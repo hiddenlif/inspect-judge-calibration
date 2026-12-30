@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inspect-judge-calibration"
+version = "0.1.0"
+description = "Inspect AI extension metrics for calibrated LLM-as-judge evaluation: Rogan-Gladen prevalence correction, calibration-aware intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap CIs."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+  { name = "Kalif Shear" },
+]
+keywords = [
+  "inspect-ai",
+  "llm-as-a-judge",
+  "evaluation",
+  "calibration",
+  "rogan-gladen",
+  "prediction-powered-inference",
+  "statistics",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "inspect-ai>=0.3.100",
+  "numpy>=1.24",
+]
+
+[project.urls]
+Homepage = "https://github.com/hiddenlif/inspect-judge-calibration"
+Repository = "https://github.com/hiddenlif/inspect-judge-calibration"
+Issues = "https://github.com/hiddenlif/inspect-judge-calibration/issues"
+
+[project.entry-points.inspect_ai]
+inspect_judge_calibration = "inspect_judge_calibration._registry"
+
+[project.optional-dependencies]
+dev = [
+  "mypy>=1.10",
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+inspect_judge_calibration = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = true

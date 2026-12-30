@@ -6,6 +6,7 @@ An [Inspect AI](https://inspect.aisi.org.uk/) extension package with `@metric` e
 - **`rogan_gladen_ci(tp, fn, tn, fp, confidence=0.95, clip=True)`**: Rogan-Gladen prevalence correction with a delta-method standard error and confidence interval that propagates both evaluation-set sampling variance and finite-sample calibration variance.
 - **`ppi_mean(cal_predictions, cal_labels, confidence=0.95, power_tuning=True, clip=True)`**: Prediction-Powered Inference (PPI) and power-tuned PPI++ (Angelopoulos et al., 2023) for binary or continuous judge scores.
 - **`clustered_bootstrap_ci(cluster_key=None, confidence=0.95, n_bootstrap=2000, seed=42)`**: Size-weighted cluster bootstrap intervals with finite-cluster Student-*t* scaling for repeated epochs or shared-document prompt families.
+- **Paired two-model comparisons (`compare_eval_logs`, `mcnemar_exact`, `paired_clustered_bootstrap`, `holm_bonferroni`)**: Compare two saved Inspect `EvalLog` runs on matched `(sample_id, epoch)` pairs using exact two-sided McNemar tests, paired cluster-resampled confidence intervals, and Holm-Bonferroni multiple-testing adjustment.
 
 All four metrics use `@metric(scores="unreduced")` and accept only JSON-safe parameters so saved `.eval` logs replay deterministically with `inspect_ai.log.recompute_metrics()`.
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inspect-judge-calibration"
-version = "0.1.0"
-description = "Inspect AI extension metrics for calibrated LLM-as-judge evaluation: Rogan-Gladen prevalence correction, calibration-aware intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap CIs."
+version = "0.2.0"
+description = "Inspect AI extension metrics for calibrated LLM-as-judge evaluation and paired model comparison: Rogan-Gladen prevalence correction, calibration-aware intervals, PPI/PPI++, clustered bootstrap CIs, exact McNemar tests, and Holm-Bonferroni correction."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

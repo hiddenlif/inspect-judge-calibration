@@ -5,6 +5,8 @@ from inspect_judge_calibration.metrics import (
     ppi_mean,
     rogan_gladen,
     rogan_gladen_ci,
+    stratified_ppi_mean,
+    stratified_rogan_gladen,
 )
 
 __all__ = [
@@ -12,4 +14,6 @@ __all__ = [
     "ppi_mean",
     "rogan_gladen",
     "rogan_gladen_ci",
+    "stratified_ppi_mean",
+    "stratified_rogan_gladen",
 ]

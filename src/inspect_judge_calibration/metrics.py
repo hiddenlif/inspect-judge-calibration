@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
+import numpy as np
 from inspect_ai.scorer import (
     CORRECT,
     INCORRECT,
@@ -15,6 +17,7 @@ from inspect_ai.scorer import (
 )
 
 from inspect_judge_calibration._stats import (
+    _observed_rate_variance,
     _validate_confidence,
     _validate_min_youden,
     _validate_non_negative_int,
@@ -23,6 +26,14 @@ from inspect_judge_calibration._stats import (
     ppi_estimate,
     rogan_gladen_ci_estimate,
     rogan_gladen_point,
+)
+from inspect_judge_calibration._stratified import (
+    StratifiedResult,
+    _validate_ppi_calibration,
+    _validate_rogan_gladen_calibration,
+    _validate_stratum_weights,
+    stratified_ppi_estimate,
+    stratified_rogan_gladen_estimate,
 )
 
 
@@ -83,6 +94,49 @@ def _extract_numeric_score(value: Value) -> float:
     raise ValueError(
         f"Expected scalar numeric or binary score, got {type(value).__name__}: {value!r}"
     )
+
+
+def _is_unscored(value: object) -> bool:
+    """Whether a score is NaN, the marker Inspect uses for samples it leaves out of metrics."""
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _cluster_label(
+    metadata: Mapping[str, Any] | None, key: str, sample_id: object, source: str
+) -> str:
+    """Read a grouping value from sample metadata, rejecting absent and None values."""
+    value = (metadata or {}).get(key)
+    if value is None:
+        raise ValueError(f"Sample {sample_id!r} is missing cluster_key {key!r} in {source}")
+    return str(value)
+
+
+def _sample_cluster_ids(scores: Sequence[SampleScore]) -> list[str]:
+    """One label per sample_id; a score without a sample_id is its own cluster."""
+    return [
+        f"id:{s.sample_id}" if s.sample_id is not None else f"index:{idx}"
+        for idx, s in enumerate(scores)
+    ]
+
+
+def _json_number_list(name: str, values: object) -> list[float]:
+    """Validate a list of plain numbers.
+
+    Inspect stores metric parameters in the log as given. NumPy arrays and integers are
+    not written as numbers, so a log holding them could not be replayed.
+    """
+    if not isinstance(values, (list, tuple)):
+        raise TypeError(
+            f"{name} must be a list of numbers, got {type(values).__name__}; "
+            "convert arrays with .tolist()"
+        )
+    for item in values:
+        if not isinstance(item, (int, float)):
+            raise TypeError(
+                f"{name} must contain plain Python numbers, got {type(item).__name__}; "
+                "convert arrays with .tolist()"
+            )
+    return [float(item) for item in values]
 
 
 @metric(scores="unreduced")
@@ -146,7 +200,8 @@ def rogan_gladen_ci(
     variance from the 2x2 confusion counts ``(tp, fn, tn, fp)`` via the Rogan-Gladen
     (1978) delta-method variance estimator. Returns a dictionary flattened by Inspect
     into ``prevalence``, ``se``, ``ci_low``, ``ci_high``, ``observed_rate``,
-    ``sensitivity``, and ``specificity``.
+    ``sensitivity``, and ``specificity``. Repeated epochs of a sample are treated as one
+    cluster, so running more epochs does not count as more independent samples.
     """
     tp_i = _validate_non_negative_int("tp", tp)
     fn_i = _validate_non_negative_int("fn", fn)
@@ -180,6 +235,13 @@ def rogan_gladen_ci(
             confidence=conf,
             clip=clip,
             min_youden=tol,
+            observed_rate_variance=(
+                _observed_rate_variance(
+                    np.asarray(binaries, dtype=float), _sample_cluster_ids(scores)
+                )
+                if scores
+                else None
+            ),
         )
         return {
             "prevalence": res.prevalence,
@@ -207,11 +269,13 @@ def ppi_mean(
     Combines judge scores on the evaluation set with paired ``(cal_predictions, cal_labels)``
     from a human-labeled calibration slice, propagating finite calibration variance into
     the returned confidence interval. Accepts JSON-safe lists of floats so saved eval logs
-    replay cleanly through ``recompute_metrics()``.
+    replay cleanly through ``recompute_metrics()``. With the default ``clip=True`` every
+    score must be in ``[0, 1]``; pass ``clip=False`` for other scales such as 1 to 10.
+    Repeated epochs of a sample are treated as one cluster.
     """
     conf = _validate_confidence(confidence)
-    cal_preds_list = [float(x) for x in cal_predictions]
-    cal_labels_list = [float(x) for x in cal_labels]
+    cal_preds_list = _json_number_list("cal_predictions", cal_predictions)
+    cal_labels_list = _json_number_list("cal_labels", cal_labels)
     # Validate calibration arrays eagerly
     ppi_estimate(
         [],
@@ -231,6 +295,7 @@ def ppi_mean(
             confidence=conf,
             power_tuning=power_tuning,
             clip=clip,
+            eval_cluster_ids=_sample_cluster_ids(scores),
         )
         return {
             "estimate": res.estimate,
@@ -258,7 +323,7 @@ def clustered_bootstrap_ci(
     Groups scores by ``sample_metadata[cluster_key]`` when ``cluster_key`` is set
     (for example, a shared manuscript, prompt family, or patient ID), or by
     ``sample_id`` when ``cluster_key is None`` (clustering repeated epochs of the
-    same sample).
+    same sample). With a single cluster the standard error and interval are NaN.
     """
     conf = _validate_confidence(confidence)
     # Validate parameters eagerly
@@ -281,20 +346,15 @@ def clustered_bootstrap_ci(
                 "n_clusters": 0.0,
             }
         values: list[float] = []
-        cluster_ids: list[str] = []
-        for idx, sample_score in enumerate(scores):
+        for sample_score in scores:
             values.append(_extract_numeric_score(sample_score.score.value))
-            if cluster_key is not None:
-                meta = sample_score.sample_metadata or {}
-                if cluster_key not in meta:
-                    raise ValueError(
-                        f"Sample {sample_score.sample_id!r} is missing cluster_key {cluster_key!r} "
-                        "in sample_metadata"
-                    )
-                cluster_ids.append(str(meta[cluster_key]))
-            else:
-                cid = sample_score.sample_id if sample_score.sample_id is not None else idx
-                cluster_ids.append(str(cid))
+        if cluster_key is not None:
+            cluster_ids = [
+                _cluster_label(s.sample_metadata, cluster_key, s.sample_id, "sample_metadata")
+                for s in scores
+            ]
+        else:
+            cluster_ids = _sample_cluster_ids(scores)
 
         res = clustered_bootstrap_estimate(
             values,
@@ -311,5 +371,162 @@ def clustered_bootstrap_ci(
             "ci_high": res.ci_high,
             "n_clusters": float(res.n_clusters),
         }
+
+    return _metric
+
+
+def _sample_strata(scores: Sequence[SampleScore], group_key: str) -> list[str]:
+    strata: list[str] = []
+    for s in scores:
+        value = (s.sample_metadata or {}).get(group_key)
+        if value is None:
+            raise ValueError(
+                f"Sample {s.sample_id!r} is missing group_key {group_key!r} in sample_metadata"
+            )
+        if not isinstance(value, (str, int, float)):
+            raise ValueError(
+                f"Sample {s.sample_id!r} has a {type(value).__name__} for group_key "
+                f"{group_key!r}; expected a string, number, or bool"
+            )
+        strata.append(str(value))
+    return strata
+
+
+def _validate_group_key(group_key: object) -> None:
+    if not isinstance(group_key, str) or not group_key:
+        raise ValueError(f"group_key must be a non-empty string, got {group_key!r}")
+
+
+def _stratified_output(
+    res: StratifiedResult, estimate_name: str, observed_name: str
+) -> dict[str, float]:
+    out = {
+        estimate_name: res.estimate,
+        "variance": res.variance,
+        "se": res.se,
+        "ci_low": res.ci_low,
+        "ci_high": res.ci_high,
+        observed_name: res.observed_mean,
+        "n_strata": float(len(res.strata)),
+    }
+    for part in res.strata:
+        out[f"{estimate_name}[{part.stratum}]"] = part.estimate
+        out[f"variance[{part.stratum}]"] = part.variance
+        out[f"se[{part.stratum}]"] = part.se
+        out[f"ci_low[{part.stratum}]"] = part.ci_low
+        out[f"ci_high[{part.stratum}]"] = part.ci_high
+        out[f"{observed_name}[{part.stratum}]"] = part.observed_mean
+        out[f"weight[{part.stratum}]"] = part.weight
+        out[f"n_eval[{part.stratum}]"] = float(part.n_eval)
+    return out
+
+
+def _empty_stratified_output(estimate_name: str, observed_name: str) -> dict[str, float]:
+    """Pooled values for an evaluation with no scored samples."""
+    names = (estimate_name, "variance", "se", "ci_low", "ci_high", observed_name)
+    return {**dict.fromkeys(names, math.nan), "n_strata": 0.0}
+
+
+@metric(scores="unreduced")
+def stratified_rogan_gladen(
+    group_key: str,
+    calibration: Mapping[str, Mapping[str, int]],
+    weights: Mapping[str, float] | None = None,
+    confidence: float = 0.95,
+    clip: bool = True,
+    min_youden: float = 1e-9,
+) -> MetricProtocol:
+    """Rogan-Gladen correction with separate judge error rates for each stratum.
+
+    Each sample's stratum is ``str(sample_metadata[group_key])``. The metric returns the pooled
+    ``prevalence``, ``variance``, ``se``, ``ci_low``, ``ci_high``, ``observed_rate``, and
+    ``n_strata``, plus per-stratum values such as ``prevalence[model-a]``.
+
+    Args:
+        group_key: Sample metadata key that holds the stratum, for example ``"model_family"``.
+        calibration: ``{stratum: {"tp": int, "fn": int, "tn": int, "fp": int}}``.
+        weights: Target share of each stratum. Defaults to its share of the evaluation scores.
+        confidence: Confidence level of the intervals.
+        clip: Clamp reported estimates and intervals to ``[0, 1]``.
+        min_youden: Each stratum must have sensitivity + specificity - 1 above this value.
+
+    Raises:
+        ValueError: At construction if a calibration slice is unusable, and at scoring time if
+            a stratum has no calibration or a weighted stratum has no samples.
+    """
+    _validate_group_key(group_key)
+    conf = _validate_confidence(confidence)
+    tol = _validate_min_youden(min_youden)
+    _validate_rogan_gladen_calibration(calibration, tol)
+    _validate_stratum_weights(weights)
+
+    def _metric(scores: list[SampleScore]) -> dict[str, float]:
+        if not scores:
+            return _empty_stratified_output("prevalence", "observed_rate")
+        res = stratified_rogan_gladen_estimate(
+            [_extract_strict_binary(s.score.value) for s in scores],
+            _sample_strata(scores, group_key),
+            calibration,
+            weights=weights,
+            eval_cluster_ids=_sample_cluster_ids(scores),
+            confidence=conf,
+            clip=clip,
+            min_youden=tol,
+        )
+        return _stratified_output(res, "prevalence", "observed_rate")
+
+    return _metric
+
+
+@metric(scores="unreduced")
+def stratified_ppi_mean(
+    group_key: str,
+    calibration: Mapping[str, Mapping[str, Sequence[float]]],
+    weights: Mapping[str, float] | None = None,
+    confidence: float = 0.95,
+    power_tuning: bool = True,
+    clip: bool = True,
+) -> MetricProtocol:
+    """Prediction-powered mean with a separate calibration slice for each stratum.
+
+    Each sample's stratum is ``str(sample_metadata[group_key])``. The metric returns the pooled
+    ``estimate``, ``variance``, ``se``, ``ci_low``, ``ci_high``, ``naive_mean``, and
+    ``n_strata``, plus per-stratum values such as ``estimate[model-a]``.
+
+    Args:
+        group_key: Sample metadata key that holds the stratum, for example ``"model_family"``.
+        calibration: ``{stratum: {"predictions": [...], "labels": [...]}}`` with paired judge
+            scores and human labels as plain Python lists.
+        weights: Target share of each stratum. Defaults to its share of the evaluation scores.
+        confidence: Confidence level of the intervals.
+        power_tuning: Choose the PPI++ weight on judge scores separately in each stratum.
+        clip: Clamp to ``[0, 1]``. Requires every score to be in ``[0, 1]``.
+
+    Raises:
+        ValueError: At construction if a calibration slice is unusable, and at scoring time if
+            a stratum has no calibration or a weighted stratum has no samples.
+    """
+    _validate_group_key(group_key)
+    conf = _validate_confidence(confidence)
+    _validate_ppi_calibration(calibration, clip)
+    for stratum, entry in calibration.items():
+        for name, values in entry.items():
+            _json_number_list(f"{name} for stratum {stratum!r}", values)
+    _validate_stratum_weights(weights)
+
+    def _metric(scores: list[SampleScore]) -> dict[str, float]:
+        if not scores:
+            return _empty_stratified_output("estimate", "naive_mean")
+        res = stratified_ppi_estimate(
+            [_extract_numeric_score(s.score.value) for s in scores],
+            _sample_strata(scores, group_key),
+            calibration,
+            weights=weights,
+            eval_cluster_ids=_sample_cluster_ids(scores),
+            confidence=conf,
+            power_tuning=power_tuning,
+            clip=clip,
+        )
+        return _stratified_output(res, "estimate", "naive_mean")
 
     return _metric

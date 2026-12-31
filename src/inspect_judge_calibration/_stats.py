@@ -81,6 +81,7 @@ class PPIResult:
     lambda_hat: float
     n_eval: int
     n_cal: int
+    df: float = math.inf
 
 
 @dataclass(frozen=True)
@@ -245,12 +246,14 @@ def _reg_inc_beta(a: float, b: float, x: float) -> float:
     return 1.0 - front * _beta_cf(b, a, 1.0 - x) / b
 
 
-def _t_ppf(p: float, df: int) -> float:
+def _t_ppf(p: float, df: float) -> float:
     """Inverse Student-t CDF via bisection on the regularized incomplete beta CDF."""
     if not 0.0 < p < 1.0:
         raise ValueError(f"Student-t quantile requires 0 < p < 1, got {p}")
     if df < 1:
         raise ValueError(f"Student-t quantile requires df >= 1, got {df}")
+    if math.isinf(df):
+        return _norm_ppf(p)
     if p == 0.5:
         return 0.0
     if p < 0.5:
@@ -273,11 +276,77 @@ def _t_ppf(p: float, df: int) -> float:
     return 0.5 * (lo + hi)
 
 
+def _t_two_sided_p(t_stat: float, df: int) -> float:
+    """Two-sided Student-t tail probability ``P(|T_df| >= |t_stat|)``."""
+    return _reg_inc_beta(df / 2.0, 0.5, df / (df + t_stat * t_stat))
+
+
+def _satterthwaite_df(terms: Sequence[tuple[float, float]]) -> float:
+    """Degrees of freedom for a sum of independent variance estimates ``(variance, df)``."""
+    total = math.fsum(var for var, _ in terms)
+    if total <= 0.0:
+        return min(df for _, df in terms)
+    inverse = math.fsum((var / total) ** 2 / df for var, df in terms)
+    return 1.0 / inverse if inverse > 0.0 else math.inf
+
+
+# Variances of means below this are floating-point residue from identical observations.
+_ZERO_VARIANCE = 1e-20
+
+
+def _boundary_variance(rate: float, n_units: int) -> float:
+    """Variance of a proportion using the add-half rate ``(x + 0.5) / (n + 1)``.
+
+    The plug-in variance ``p * (1 - p) / n`` is exactly zero when every observation
+    agrees, which would claim certainty from a finite sample.
+    """
+    shrunk = (rate * n_units + 0.5) / (n_units + 1.0)
+    return shrunk * (1.0 - shrunk) / n_units
+
+
+def _binomial_variance(successes: int, n: int) -> float:
+    """Variance of an observed proportion, kept positive when it is exactly 0 or 1."""
+    rate = successes / n
+    if 0 < successes < n:
+        return rate * (1.0 - rate) / n
+    return _boundary_variance(rate, n)
+
+
+def _is_binary_array(arr: np.ndarray) -> bool:
+    return bool(np.all((arr == 0.0) | (arr == 1.0)))
+
+
+def _clustered_variance_of_mean(arr: np.ndarray, cluster_ids: Sequence[str]) -> tuple[float, int]:
+    """Cluster-robust variance of a mean, with the ``C / (C - 1)`` correction, and ``C``.
+
+    Equals ``var(arr, ddof=1) / n`` when every cluster has one observation. The variance
+    is NaN when there is one cluster, because between-cluster variance is then unknown.
+    """
+    _, codes = np.unique(np.asarray(cluster_ids, dtype=str), return_inverse=True)
+    n_clusters = int(np.max(codes)) + 1
+    if n_clusters == 1:
+        return math.nan, 1
+    sums = np.bincount(codes.ravel(), weights=arr - float(np.mean(arr)))
+    var = n_clusters / (n_clusters - 1) * float(np.sum(sums**2)) / len(arr) ** 2
+    return var, n_clusters
+
+
+def _observed_rate_variance(arr: np.ndarray, cluster_ids: Sequence[str]) -> float:
+    """Variance of a binary mean that counts repeated observations of a cluster once."""
+    rate = float(np.mean(arr))
+    if len(set(cluster_ids)) == len(arr):
+        return _binomial_variance(round(float(np.sum(arr))), len(arr))
+    var, n_clusters = _clustered_variance_of_mean(arr, cluster_ids)
+    if math.isnan(var) or var <= _ZERO_VARIANCE:
+        return _boundary_variance(rate, n_clusters)
+    return var
+
+
 def _coerce_binary_01(value: object) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         return int(value)
-    if isinstance(value, int) and value in (0, 1):
-        return value
+    if isinstance(value, (int, np.integer)) and value in (0, 1):
+        return int(value)
     if isinstance(value, float) and math.isfinite(value) and value in (0.0, 1.0):
         return int(value)
     raise ValueError(f"Expected binary 0/1 value, got {value!r}")
@@ -332,7 +401,8 @@ def calibration_summary(
     p_pred = (counts.tp + counts.fp) / n
     p_gold = (counts.tp + counts.fn) / n
     p_exp = p_pred * p_gold + (1.0 - p_pred) * (1.0 - p_gold)
-    kappa = (p_obs - p_exp) / (1.0 - p_exp) if abs(1.0 - p_exp) > 1e-12 else 1.0
+    # Kappa is 0 / 0 when judge and human both use a single identical class.
+    kappa = (p_obs - p_exp) / (1.0 - p_exp) if abs(1.0 - p_exp) > 1e-12 else None
 
     return CalibrationSummary(
         counts=counts,
@@ -381,6 +451,7 @@ def rogan_gladen_ci_estimate(
     confidence: float = 0.95,
     clip: bool = True,
     min_youden: float = 1e-9,
+    observed_rate_variance: float | None = None,
 ) -> RoganGladenCIResult:
     """Compute Rogan-Gladen prevalence and delta-method CI propagating calibration error.
 
@@ -391,6 +462,11 @@ def rogan_gladen_ci_estimate(
             + (1 - theta_var)^2 * Sp * (1 - Sp) / n_cal_neg
         ]
     where theta_var is clamped to [0, 1] so boundary estimates stay well-behaved.
+
+    A proportion that is exactly 0 or 1 (p_hat, Se, or Sp) contributes the variance of
+    the add-half rate (x + 0.5) / (n + 1), because the plug-in variance would be zero.
+    ``observed_rate_variance`` replaces the p_hat term, for example with a cluster-robust
+    variance when the evaluation set holds repeated epochs of the same sample.
     """
     n_eval_i = _validate_non_negative_int("n_eval", n_eval)
     obs_pos_i = _validate_non_negative_int("observed_positives", observed_positives)
@@ -403,6 +479,14 @@ def rogan_gladen_ci_estimate(
     fp_i = _validate_non_negative_int("fp", fp)
     conf = _validate_confidence(confidence)
     tol = _validate_min_youden(min_youden)
+
+    if observed_rate_variance is not None and not (
+        math.isfinite(observed_rate_variance) and observed_rate_variance >= 0.0
+    ):
+        raise ValueError(
+            "observed_rate_variance must be finite and non-negative, "
+            f"got {observed_rate_variance!r}"
+        )
 
     n_cal_pos = tp_i + fn_i
     n_cal_neg = tn_i + fp_i
@@ -443,9 +527,13 @@ def rogan_gladen_ci_estimate(
     theta_clamped = min(1.0, max(0.0, raw))
     prevalence = theta_clamped if clip else raw
 
-    var_p = p_hat * (1.0 - p_hat) / n_eval_i
-    var_se = se_hat * (1.0 - se_hat) / n_cal_pos
-    var_sp = sp_hat * (1.0 - sp_hat) / n_cal_neg
+    var_p = (
+        _binomial_variance(obs_pos_i, n_eval_i)
+        if observed_rate_variance is None
+        else observed_rate_variance
+    )
+    var_se = _binomial_variance(tp_i, n_cal_pos)
+    var_sp = _binomial_variance(tn_i, n_cal_neg)
     var_theta = (
         var_p
         + (theta_clamped * theta_clamped) * var_se
@@ -484,6 +572,7 @@ def ppi_estimate(
     confidence: float = 0.95,
     power_tuning: bool = True,
     clip: bool = False,
+    eval_cluster_ids: Sequence[str] | None = None,
 ) -> PPIResult:
     """Compute Prediction-Powered Inference (PPI / PPI++) mean estimate and CI.
 
@@ -491,6 +580,16 @@ def ppi_estimate(
         theta_hat = lam * mean(f_eval) + mean(y_cal - lam * f_cal)
     When power_tuning=True, sets lam = clip(Cov(y_cal, f_cal) / ((1 + n_cal/n_eval) * Var(f)), 0, 1)
     using pooled Var(f); when power_tuning=False, sets lam = 1.0 (classical PPI).
+
+    ``eval_cluster_ids`` marks repeated observations (for example epochs of one sample) so
+    they are not counted as independent, and n_eval above is then the number of clusters.
+    ``clip=True`` requires every score to be in [0, 1].
+    When 0/1 scores leave a variance term at exactly zero, the variance of the add-half rate
+    (x + 0.5) / (n + 1) is used instead.
+
+    The interval uses a Student-t quantile with Welch-Satterthwaite degrees of freedom
+    (``df``). Power tuning fits ``lam`` on the calibration set, so it costs one more degree
+    of freedom in the residual variance.
     """
     conf = _validate_confidence(confidence)
     if len(cal_predictions) != len(cal_labels):
@@ -506,6 +605,21 @@ def ppi_estimate(
     y_cal = np.asarray(cal_labels, dtype=float)
     if not (np.all(np.isfinite(f_cal)) and np.all(np.isfinite(y_cal))):
         raise ValueError("cal_predictions and cal_labels must contain only finite numbers")
+    f_eval = np.asarray(eval_predictions, dtype=float)
+    if not np.all(np.isfinite(f_eval)):
+        raise ValueError("eval_predictions must contain only finite numbers")
+    if clip:
+        for arr in (f_cal, y_cal, f_eval):
+            if arr.size and (float(arr.min()) < 0.0 or float(arr.max()) > 1.0):
+                raise ValueError(
+                    "clip=True clamps the estimate to [0, 1] but the scores fall outside "
+                    "[0, 1]; pass clip=False or rescale the scores"
+                )
+    if eval_cluster_ids is not None and len(eval_cluster_ids) != len(eval_predictions):
+        raise ValueError(
+            "eval_predictions and eval_cluster_ids must have equal length, "
+            f"got {len(eval_predictions)} and {len(eval_cluster_ids)}"
+        )
 
     n_eval = len(eval_predictions)
     if n_eval == 0:
@@ -522,12 +636,14 @@ def ppi_estimate(
             n_cal=n_cal,
         )
 
-    f_eval = np.asarray(eval_predictions, dtype=float)
-    if not np.all(np.isfinite(f_eval)):
-        raise ValueError("eval_predictions must contain only finite numbers")
-
     naive_mean = float(np.mean(f_eval))
-    var_f_eval = float(np.var(f_eval, ddof=1)) if n_eval > 1 else 0.0
+    ids = eval_cluster_ids if eval_cluster_ids is not None else [str(i) for i in range(n_eval)]
+    var_f_mean, n_units = _clustered_variance_of_mean(f_eval, ids)
+    if math.isnan(var_f_mean):
+        # One independent unit has no sample variance, so borrow the pooled score variance.
+        var_f_mean = float(np.var(np.concatenate([f_cal, f_eval]), ddof=1))
+    if var_f_mean <= _ZERO_VARIANCE and _is_binary_array(f_eval):
+        var_f_mean = _boundary_variance(naive_mean, n_units)
 
     if power_tuning:
         # Estimate Cov(Y, f) on calibration set and Var(f) pooled across eval + cal
@@ -537,7 +653,7 @@ def ppi_estimate(
         if var_f_pooled <= 1e-12:
             lam = 0.0
         else:
-            lam_raw = cov_yf / ((1.0 + n_cal / n_eval) * var_f_pooled)
+            lam_raw = cov_yf / ((1.0 + n_cal / n_units) * var_f_pooled)
             lam = min(1.0, max(0.0, lam_raw))
     else:
         lam = 1.0
@@ -547,13 +663,20 @@ def ppi_estimate(
     raw_estimate = lam * naive_mean + rectifier
     estimate = min(1.0, max(0.0, raw_estimate)) if clip else raw_estimate
 
-    var_rect = float(np.var(rectifier_vals, ddof=1))
-    var_ppi = (lam * lam * var_f_eval) / n_eval + var_rect / n_cal
+    residual_ddof = 2 if power_tuning and n_cal > 2 else 1
+    var_rect_mean = float(np.var(rectifier_vals, ddof=residual_ddof)) / n_cal
+    if var_rect_mean <= _ZERO_VARIANCE and _is_binary_array(f_cal) and _is_binary_array(y_cal):
+        var_rect_mean = _boundary_variance(0.0, n_cal)
+    var_f_term = lam * lam * var_f_mean
+    var_ppi = var_f_term + var_rect_mean
     stderr = math.sqrt(max(0.0, var_ppi))
 
-    z = _norm_ppf(0.5 + 0.5 * conf)
-    ci_low = estimate - z * stderr
-    ci_high = estimate + z * stderr
+    df = _satterthwaite_df(
+        [(var_f_term, float(max(1, n_units - 1))), (var_rect_mean, float(n_cal - residual_ddof))]
+    )
+    crit = _t_ppf(0.5 + 0.5 * conf, df)
+    ci_low = estimate - crit * stderr
+    ci_high = estimate + crit * stderr
     if clip:
         ci_low = min(1.0, max(0.0, ci_low))
         ci_high = min(1.0, max(0.0, ci_high))
@@ -569,6 +692,7 @@ def ppi_estimate(
         lambda_hat=lam,
         n_eval=n_eval,
         n_cal=n_cal,
+        df=df,
     )
 
 
@@ -581,7 +705,11 @@ def clustered_bootstrap_estimate(
     seed: int = 42,
     clip: bool = False,
 ) -> ClusteredBootstrapResult:
-    """Compute size-weighted cluster bootstrap mean and CI with Student-t envelope."""
+    """Compute size-weighted cluster bootstrap mean and CI with Student-t envelope.
+
+    With a single cluster the between-cluster variance cannot be estimated, so ``se``,
+    ``ci_low``, and ``ci_high`` are NaN.
+    """
     conf = _validate_confidence(confidence)
     if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, int) or n_bootstrap < 100:
         raise ValueError(f"n_bootstrap must be an integer >= 100, got {n_bootstrap!r}")
@@ -621,9 +749,9 @@ def clustered_bootstrap_estimate(
         val = min(1.0, max(0.0, mean_est)) if clip else mean_est
         return ClusteredBootstrapResult(
             mean=val,
-            se=0.0,
-            ci_low=val,
-            ci_high=val,
+            se=math.nan,
+            ci_low=math.nan,
+            ci_high=math.nan,
             n_observations=n_obs,
             n_clusters=1,
         )

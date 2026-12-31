@@ -16,8 +16,14 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from inspect_judge_calibration._stats import _coerce_binary_01, _t_ppf, _validate_confidence
-from inspect_judge_calibration.metrics import _extract_numeric_score
+from inspect_judge_calibration._stats import (
+    _ZERO_VARIANCE,
+    _coerce_binary_01,
+    _t_ppf,
+    _t_two_sided_p,
+    _validate_confidence,
+)
+from inspect_judge_calibration.metrics import _cluster_label, _extract_numeric_score, _is_unscored
 
 if TYPE_CHECKING:
     from inspect_ai.log import EvalLog
@@ -98,7 +104,8 @@ def mcnemar_exact(
     else:
         k = min(a_only, b_only)
         # Exact two-sided binomial(discordant, 0.5) tail probability
-        tail = sum(math.comb(discordant, i) for i in range(k + 1)) * (0.5**discordant)
+        # Divide exact integers: 0.5**discordant underflows above about 1,000 pairs
+        tail = sum(math.comb(discordant, i) for i in range(k + 1)) / 2**discordant
         p_val = min(1.0, 2.0 * tail)
 
     rate_a = (both_1 + a_only) / n
@@ -128,7 +135,14 @@ def paired_clustered_bootstrap(
     n_bootstrap: int = 2000,
     seed: int = 42,
 ) -> PairedBootstrapResult:
-    """Compute paired cluster-resampled difference (mean_a - mean_b) and CI."""
+    """Compute paired cluster-resampled difference (mean_a - mean_b) and CI.
+
+    The p-value is the larger of the bootstrap p-value and the Student-t p-value with
+    ``n_clusters - 1`` degrees of freedom, matching the wider-of-two rule used for the CI.
+    When every cluster shows the same non-zero difference, the p-value is at least the
+    exact sign-flip bound ``2 ** (1 - n_clusters)``. With a single cluster, ``se`` and the
+    interval are NaN and the p-value is 1.
+    """
     conf = _validate_confidence(confidence)
     if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, int) or n_bootstrap < 100:
         raise ValueError(f"n_bootstrap must be an integer >= 100, got {n_bootstrap!r}")
@@ -169,9 +183,9 @@ def paired_clustered_bootstrap(
             mean_a=mean_a,
             mean_b=mean_b,
             delta=delta,
-            se=0.0,
-            ci_low=delta,
-            ci_high=delta,
+            se=math.nan,
+            ci_low=math.nan,
+            ci_high=math.nan,
             p_value=1.0,
         )
 
@@ -197,6 +211,10 @@ def paired_clustered_bootstrap(
     # Two-sided bootstrap p-value centered at zero null
     centered = boot_deltas - delta
     p_value = float((np.sum(np.abs(centered) >= abs(delta)) + 1.0) / (n_bootstrap + 1.0))
+    if stderr**2 > _ZERO_VARIANCE:
+        p_value = max(p_value, _t_two_sided_p(delta / stderr, n_clusters - 1))
+    else:
+        p_value = max(p_value, 2.0 ** (1 - n_clusters))
 
     return PairedBootstrapResult(
         n_pairs=n,
@@ -252,20 +270,23 @@ def _extract_log_scores(
             resolved_scorer = next(iter(scores_map.keys()))
         if resolved_scorer not in scores_map:
             continue
-        val = _extract_numeric_score(scores_map[resolved_scorer].value)
+        value = scores_map[resolved_scorer].value
+        if _is_unscored(value):
+            continue
+        val = _extract_numeric_score(value)
         if cluster_key is not None:
-            meta = sample.metadata or {}
-            if cluster_key not in meta:
-                raise ValueError(
-                    f"Sample {sample.id!r} is missing cluster_key {cluster_key!r} in metadata"
-                )
-            cid = str(meta[cluster_key])
+            cid = _cluster_label(sample.metadata, cluster_key, sample.id, "metadata")
         else:
             cid = str(sample.id)
-        extracted[(str(sample.id), int(sample.epoch))] = (val, cid)
+        key = (str(sample.id), int(sample.epoch))
+        if key in extracted:
+            raise ValueError(f"EvalLog contains duplicate sample id and epoch {key!r}")
+        extracted[key] = (val, cid)
 
     if resolved_scorer is None:
         raise ValueError("EvalLog contains no scored samples")
+    if not extracted:
+        raise ValueError(f"EvalLog contains no samples scored by {resolved_scorer!r}")
     return resolved_scorer, extracted
 
 
@@ -282,11 +303,12 @@ def compare_eval_logs(
     """Pair two Inspect AI EvalLog runs by (sample_id, epoch) and compute paired CIs and McNemar.
 
     Computes ``log_a - log_b`` across matched ``(sample_id, epoch)`` pairs. When all matched
-    scores are strictly binary (0.0 or 1.0), also computes ``mcnemar_exact``.
+    scores are strictly binary (0.0 or 1.0), also computes ``mcnemar_exact``. Samples with a
+    NaN score (Inspect's "unscored" marker) are skipped, as Inspect does for its own metrics.
     """
     resolved_a, map_a = _extract_log_scores(log_a, scorer_name, cluster_key)
     resolved_b, map_b = _extract_log_scores(log_b, resolved_a, cluster_key)
-    if resolved_a != resolved_b:
+    if resolved_a != resolved_b:  # pragma: no cover - log_b is always read with resolved_a
         raise ValueError(f"Scorer mismatch between logs: {resolved_a!r} vs {resolved_b!r}")
 
     matched_keys = sorted(set(map_a.keys()) & set(map_b.keys()))
@@ -298,7 +320,12 @@ def compare_eval_logs(
     cids: list[str] = []
     for key in matched_keys:
         va, cid_a = map_a[key]
-        vb, _ = map_b[key]
+        vb, cid_b = map_b[key]
+        if cid_a != cid_b:
+            raise ValueError(
+                f"Sample {key[0]!r} epoch {key[1]} has cluster {cid_a!r} in log_a "
+                f"but {cid_b!r} in log_b"
+            )
         vals_a.append(va)
         vals_b.append(vb)
         cids.append(cid_a)

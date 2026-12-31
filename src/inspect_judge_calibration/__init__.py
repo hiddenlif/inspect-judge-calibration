@@ -29,7 +29,7 @@ from inspect_judge_calibration.metrics import (
     rogan_gladen_ci,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "CalibrationSummary",

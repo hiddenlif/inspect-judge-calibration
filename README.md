@@ -12,16 +12,20 @@ All four metrics use `@metric(scores="unreduced")` and accept only JSON-safe par
 
 ## Installation
 
-Install directly from GitHub:
-
 ```bash
-pip install git+https://github.com/hiddenlif/inspect-judge-calibration.git
+pip install inspect-judge-calibration
 ```
 
 Or with `uv`:
 
 ```bash
-uv pip install git+https://github.com/hiddenlif/inspect-judge-calibration.git
+uv pip install inspect-judge-calibration
+```
+
+Or directly from GitHub:
+
+```bash
+pip install git+https://github.com/hiddenlif/inspect-judge-calibration.git
 ```
 
 The package registers an `inspect_ai` setuptools entry point (`inspect_judge_calibration = "inspect_judge_calibration._registry"`), so Inspect discovers the metrics automatically once installed.
